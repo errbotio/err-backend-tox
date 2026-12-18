@@ -1,8 +1,9 @@
 from err_backend_tox.err_tox import (
-    TOXMUCRoom,
     ToxBackend,
     ToxConnection,
     ToxIdentifier,
+    TOXMUCRoom,
+    ToxRoomOccupant,
     ToxStreamer,
 )
 
@@ -11,5 +12,6 @@ __all__ = [
     "ToxBackend",
     "ToxConnection",
     "ToxIdentifier",
+    "ToxRoomOccupant",
     "ToxStreamer",
 ]
