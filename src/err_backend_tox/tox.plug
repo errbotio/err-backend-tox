@@ -1,6 +1,12 @@
 [Core]
 Name = Tox
-Module = tox
+Module = err_tox
 
 [Documentation]
 Description = This is the TOX backend for Err.
+
+[Python]
+Version = 3
+
+[Errbot]
+min = 6.1.0
