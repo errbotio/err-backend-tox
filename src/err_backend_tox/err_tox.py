@@ -1,6 +1,7 @@
 import io
 import logging
 import os
+import re
 from os.path import exists, join
 from threading import Thread
 from time import sleep
@@ -54,6 +55,8 @@ except ImportError:
 
 
 TOX_MAX_MESS_LENGTH = 1368
+
+_CHATROOM_RE = re.compile(r"^ChatRoom #(\d+)(?::.*)?$", re.DOTALL)
 
 NOT_ADMIN = "You are not recognized as an administrator of this bot"
 
@@ -125,7 +128,7 @@ class ToxIdentifier(Person):
         return self._client_id or self._username or ""
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, Person):
+        if not isinstance(other, Person) or isinstance(other, RoomOccupant):
             return False
         return self.person == other.person
 
@@ -166,7 +169,9 @@ class ToxRoomOccupant(ToxIdentifier, RoomOccupant):
         return self._client_id or self.nick
 
     def __str__(self) -> str:
-        return f"{self._room}/{self.nick}"
+        if self._room.node is not None:
+            return f"#{self._room.node}/{self.person}"
+        return f"{self._room}/{self.person}"
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, ToxRoomOccupant):
@@ -271,7 +276,10 @@ class ToxConnection(Tox):
         log.debug("TOX: user %s changed state in group %s", friend_group_number, group_number)
         newstatus = TOX_GROUP_TO_ERR_STATUS.get(change)
         if newstatus:
-            room = self.backend.query_room(str(group_number)) or TOXMUCRoom(self, group_number, bot=self.backend)
+            room = self.backend.query_room(str(group_number))
+            if room is None:
+                room = TOXMUCRoom(self, group_number, bot=self.backend)
+                self.rooms.add(room)
             nick = self.group_peername(group_number, friend_group_number)
             occupant = ToxRoomOccupant(room=room, friend_group_number=friend_group_number, username=nick)
             pres = Presence(identifier=occupant, status=newstatus)
@@ -295,7 +303,10 @@ class ToxConnection(Tox):
 
     def on_group_message(self, group_number: int, friend_group_number: int, message: str) -> None:
         log.debug("TOX: Group-%i User-%i: %s", group_number, friend_group_number, message)
-        room = self.backend.query_room(str(group_number)) or TOXMUCRoom(self, group_number, bot=self.backend)
+        room = self.backend.query_room(str(group_number))
+        if room is None:
+            room = TOXMUCRoom(self, group_number, bot=self.backend)
+            self.rooms.add(room)
         try:
             nick = self.group_peername(group_number, friend_group_number)
         except OperationFailedError:
@@ -391,10 +402,28 @@ class ToxConnection(Tox):
 
 
 class TOXMUCRoom(Room):
-    def __init__(self, conn: ToxConnection, group_number: int | None = None, bot: "ToxBackend | None" = None):
+    def __init__(
+        self,
+        conn: ToxConnection | None = None,
+        group_number: int | None = None,
+        bot: "ToxBackend | None" = None,
+    ):
         self._node = str(group_number) if group_number is not None else None
         self.conn = conn
         self._bot = bot
+        self._topic = ""
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "_node": self._node,
+            "_topic": self.topic if self.joined else "",
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self._node = state.get("_node")
+        self._topic = state.get("_topic", "")
+        self.conn = None
+        self._bot = None
 
     @property
     def node(self) -> str | None:
@@ -441,18 +470,24 @@ class TOXMUCRoom(Room):
 
     @property
     def topic(self) -> str:
+        if self.joined and self.conn is not None:
+            try:
+                return self.conn.group_get_title(self.group_number)
+            except (OperationFailedError, KeyError):
+                return self._topic
         if self.joined:
-            return self.conn.group_get_title(self.group_number)
+            return self._topic
         return "[Not Joined]"
 
     @topic.setter
     def topic(self, topic: str) -> None:
-        if self.joined:
+        self._topic = topic
+        if self.joined and self.conn is not None:
             self.conn.group_set_title(self.group_number, topic)
 
     @property
     def occupants(self) -> list[ToxRoomOccupant]:
-        if self.joined:
+        if self.joined and self.conn is not None:
             return [
                 ToxRoomOccupant(room=self, friend_group_number=idx, username=name)
                 for idx, name in enumerate(self.conn.group_get_names(self.group_number))
@@ -580,7 +615,25 @@ class ToxBackend(ErrBot):
             self.conn.connect(self.bot_config.TOX_BOOTSTRAP_SERVER)
         return self.conn
 
+    @staticmethod
+    def _parse_room_id(room: str) -> str:
+        match = _CHATROOM_RE.match(room)
+        if match:
+            return match.group(1)
+        if room.startswith("#"):
+            return room[1:]
+        return room
+
     def build_identifier(self, text_representation: str) -> Identifier:
+        if text_representation == "Unjoined Room":
+            return TOXMUCRoom(self.conn, bot=self)
+        if text_representation.startswith("Unjoined Room/"):
+            _, nick = text_representation.split("/", 1)
+            return ToxRoomOccupant(room=TOXMUCRoom(self.conn, bot=self), username=nick)
+        match = _CHATROOM_RE.match(text_representation)
+        if match:
+            room_str = match.group(1)
+            return self.query_room(room_str) or TOXMUCRoom(self.conn, int(room_str), bot=self)
         if text_representation.startswith("#"):
             rem = text_representation[1:]
             if "/" in rem:
@@ -618,9 +671,9 @@ class ToxBackend(ErrBot):
         return list(self.conn.rooms)
 
     def query_room(self, room: str | None) -> TOXMUCRoom | None:
-        if room is None:
+        if room is None or room == "Unjoined Room":
             return TOXMUCRoom(self.conn, bot=self)  # either it is a new room
-        room_id = str(room).lstrip("#")
+        room_id = self._parse_room_id(str(room))
         for gc in self.conn.rooms:  # or it must exist here.
             if gc.node == room_id:
                 return gc
