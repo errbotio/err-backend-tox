@@ -1,5 +1,6 @@
 import importlib.metadata
 import io
+import pickle
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -22,6 +23,7 @@ from errbot.backends.base import (
 )
 from errbot.bootstrap import CORE_BACKENDS
 from errbot.core import ErrBot
+from errbot.storage.shelf import ShelfStoragePlugin
 from errbot.utils import entry_point_plugins, find_roots
 
 from err_backend_tox import err_tox
@@ -307,6 +309,143 @@ class TestIdentifiers:
         fallback_occ = ToxRoomOccupant(room=room, friend_group_number=3)
         assert fallback_occ.nick == "3"
 
+    def test_identifier_equality_symmetry(self, tox_backend):
+        room = TOXMUCRoom(tox_backend.conn, group_number=0, bot=tox_backend)
+        person = ToxIdentifier(client_id="alice", username="alice")
+        occ = ToxRoomOccupant(room=room, username="alice")
+
+        assert person != occ
+        assert occ != person
+        assert person != room
+        assert room != person
+        assert occ != room
+        assert room != occ
+
+    def test_identifier_round_trips(self, tox_backend):
+        # ToxIdentifier round-trips
+        for person in (
+            tox_backend.bot_identifier,
+            ToxIdentifier(client_id=USER_PK, username="alice"),
+            ToxIdentifier(client_id=USER_ADDRESS),
+            ToxIdentifier(username="alice"),
+        ):
+            built = tox_backend.build_identifier(str(person))
+            assert isinstance(built, ToxIdentifier)
+            assert isinstance(built, Person)
+            assert built == person
+            assert hash(built) == hash(person)
+
+        # Joined TOXMUCRoom round-trips (empty topic, plain topic, topic with '/' and ':')
+        room = tox_backend.query_room(None)
+        room.create()
+        for topic in ("", "Tox Testing", "Dev/Ops: Main"):
+            room.topic = topic
+            queried = tox_backend.query_room(str(room))
+            assert queried == room
+            assert isinstance(queried, Room)
+
+            built_room = tox_backend.build_identifier(str(room))
+            assert isinstance(built_room, TOXMUCRoom)
+            assert isinstance(built_room, Room)
+            assert built_room == room
+
+        # Unjoined TOXMUCRoom round-trip
+        unjoined = tox_backend.query_room(None)
+        assert tox_backend.query_room(str(unjoined)) == unjoined
+        built_unjoined = tox_backend.build_identifier(str(unjoined))
+        assert isinstance(built_unjoined, TOXMUCRoom)
+        assert isinstance(built_unjoined, Room)
+        assert built_unjoined == unjoined
+
+        # ToxRoomOccupant round-trips
+        for occ in (
+            ToxRoomOccupant(room=room, friend_group_number=0, username="admin"),
+            ToxRoomOccupant(room=room, friend_group_number=3),
+            ToxRoomOccupant(room=room, username="alice/work"),
+            ToxRoomOccupant(room=room, username="alice", client_id=USER_PK),
+            ToxRoomOccupant(room=unjoined, username="guest"),
+        ):
+            built_occ = tox_backend.build_identifier(str(occ))
+            assert isinstance(built_occ, ToxRoomOccupant)
+            assert isinstance(built_occ, RoomOccupant)
+            assert isinstance(built_occ, Person)
+            assert built_occ == occ
+            assert built_occ.room == occ.room
+            assert hash(built_occ) == hash(occ)
+
+    @pytest.mark.parametrize("protocol", [2, pickle.HIGHEST_PROTOCOL])
+    def test_identifier_pickle_round_trips(self, tox_backend, protocol):
+        room = tox_backend.query_room(None)
+        room.create()
+        room.topic = "Pickle Room"
+        unjoined = tox_backend.query_room(None)
+        occ = ToxRoomOccupant(room=room, friend_group_number=1, username="alice")
+        person = ToxIdentifier(client_id=USER_PK, username="alice")
+
+        # Person
+        restored_person = pickle.loads(pickle.dumps(person, protocol=protocol))
+        assert restored_person == person
+        assert hash(restored_person) == hash(person)
+        assert str(restored_person) == str(person)
+
+        # Joined room
+        restored_room = pickle.loads(pickle.dumps(room, protocol=protocol))
+        assert restored_room == room
+        assert hash(restored_room) == hash(room)
+        assert restored_room.conn is None
+        assert restored_room._bot is None
+        assert restored_room.topic == "Pickle Room"
+        assert restored_room.occupants == []
+        assert str(restored_room) == str(room)
+        assert tox_backend.query_room(str(restored_room)) == room
+        assert tox_backend.build_identifier(str(restored_room)) == room
+
+        # Unjoined room
+        restored_unjoined = pickle.loads(pickle.dumps(unjoined, protocol=protocol))
+        assert restored_unjoined == unjoined
+        assert restored_unjoined.conn is None
+        assert restored_unjoined._bot is None
+        assert str(restored_unjoined) == "Unjoined Room"
+
+        # Room occupant
+        restored_occ = pickle.loads(pickle.dumps(occ, protocol=protocol))
+        assert restored_occ == occ
+        assert hash(restored_occ) == hash(occ)
+        assert restored_occ.room == room
+        assert restored_occ.room.conn is None
+        assert restored_occ.room._bot is None
+        assert str(restored_occ) == str(occ)
+        assert tox_backend.build_identifier(str(restored_occ)) == occ
+
+    def test_shelf_storage_plugin_round_trips(self, tox_backend, tmp_path):
+        room = tox_backend.query_room(None)
+        room.create()
+        room.topic = "Shelf Room"
+        occ = ToxRoomOccupant(room=room, friend_group_number=0, username="admin")
+        person = ToxIdentifier(client_id=USER_PK, username="alice")
+
+        storage_plugin = ShelfStoragePlugin(tox_backend.bot_config)
+        shelf = storage_plugin.open("identifier_test")
+        try:
+            shelf.set("person", person)
+            shelf.set("bot", tox_backend.bot_identifier)
+            shelf.set("room", room)
+            shelf.set("occupant", occ)
+        finally:
+            shelf.close()
+
+        reopened = storage_plugin.open("identifier_test")
+        try:
+            assert reopened.get("person") == person
+            assert reopened.get("bot") == tox_backend.bot_identifier
+            assert reopened.get("room") == room
+            assert reopened.get("occupant") == occ
+            assert reopened.get("room").conn is None
+            assert reopened.get("room")._bot is None
+            assert reopened.get("occupant").room.conn is None
+        finally:
+            reopened.close()
+
 
 class TestToxBackendInit:
     def test_missing_pytox_raises_runtime_error(self, tmp_path):
@@ -421,6 +560,17 @@ class TestToxConnection:
         call_count = tox_backend.callback_presence.call_count
         conn.on_group_namelist_change(0, 0, Tox.CHAT_CHANGE_PEER_NAME)
         assert tox_backend.callback_presence.call_count == call_count
+
+    def test_on_group_message_tracks_unregistered_room(self, tox_backend):
+        conn = tox_backend.conn
+        conn.groups[5] = {"title": "Implicit Group", "peers": {0: "bob"}}
+        assert tox_backend.query_room("5") is None
+
+        conn.on_group_message(5, 0, "hello")
+        msg = tox_backend.callback_message.call_args[0][0]
+        assert tox_backend.query_room(str(msg.to)) == msg.to
+        assert tox_backend.build_identifier(str(msg.to)) == msg.to
+        assert tox_backend.build_identifier(str(msg.frm)) == msg.frm
 
     def test_user_status_message_and_connection_presence(self, tox_backend):
         conn = tox_backend.conn
